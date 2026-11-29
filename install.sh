@@ -30,6 +30,7 @@ BLINKPY_VERSION="${BLINKPY_VERSION:-0.25.9}"
 OFFSITE="${OFFSITE:-ask}"                       # ask = offer the Backblaze B2 copy at the end; no = skip it
 OFFSITE_SCHEDULE="${OFFSITE_SCHEDULE:-hourly}"  # how often clips are copied to B2 (systemd OnCalendar)
 OFFSITE_CTID="${OFFSITE_CTID:-}"                # set to an existing container ID to only add the B2 copy
+LOCAL_KEEP_DAYS="${LOCAL_KEEP_DAYS:-}"          # with B2 on: days of clips to keep on the host (blank = keep all)
 # ==================================
 
 G="\e[32m"; R="\e[31m"; Y="\e[33m"; N="\e[0m"
@@ -91,7 +92,46 @@ setup_offsite() {
   fi
   ok "Bucket $bucket reachable"
 
+  echo
+  echo "Free up space on the host (optional)"
+  echo "  B2 keeps every clip permanently. The host can keep just recent ones: after each upload,"
+  echo "  host clips older than the number of days you pick are removed, but only once rclone has"
+  echo "  checked that B2 holds an identical copy. Anything not yet confirmed in B2 stays."
+  local keep
+  while true; do
+    read -r -p "Days of clips to keep on the host, blank keeps everything [${LOCAL_KEEP_DAYS}]: " keep
+    keep="${keep:-$LOCAL_KEEP_DAYS}"
+    [[ -z "$keep" ]] && break
+    [[ "$keep" =~ ^[0-9]+$ ]] && (( keep >= 1 && keep <= 3650 )) && break
+    echo "Enter a whole number of days from 1 to 3650, or leave it blank."
+  done
+
   tmp="$(mktemp -d)"
+  cat > "$tmp/prune-local.sh" <<'PRUNEEOF'
+#!/usr/bin/env bash
+# Remove host clips older than KEEP_DAYS, but only the ones rclone confirms are
+# identical (same size and SHA-1) in the B2 copy. Anything missing or different
+# in B2 is kept. Usage: prune-local.sh <clips folder> <rclone target> <keep days>
+set -euo pipefail
+SRC="$1"; TARGET="$2"; KEEP_DAYS="$3"
+[[ "$KEEP_DAYS" =~ ^[0-9]+$ ]] && (( KEEP_DAYS >= 1 )) || { echo "keep days must be 1 or more" >&2; exit 2; }
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+cd "$SRC"
+find . -type f -name '*.mp4' -mmin +$(( KEEP_DAYS * 1440 )) -printf '%P\n' | LC_ALL=C sort > "$work/old"
+total=$(wc -l < "$work/old")
+if (( total == 0 )); then echo "No host clips older than $KEEP_DAYS days."; exit 0; fi
+# Exit code is non-zero whenever any file is missing or different; that's expected.
+rclone check "$SRC" "$TARGET" --one-way --files-from "$work/old" --match "$work/match" -q || true
+touch "$work/match"
+LC_ALL=C sort "$work/match" | LC_ALL=C comm -12 "$work/old" - > "$work/safe"
+removed=0
+while IFS= read -r f; do
+  [[ -n "$f" && "$f" != /* && "$f" != *..* && -f "$SRC/$f" ]] || continue
+  rm -f -- "$SRC/$f"; removed=$(( removed + 1 ))
+done < "$work/safe"
+find "$SRC" -mindepth 1 -type d -empty -mmin +1440 -delete
+echo "Removed $removed host clips older than $KEEP_DAYS days that are safely in B2; kept $(( total - removed )) not yet confirmed there."
+PRUNEEOF
   cat > "$tmp/blink-offsite.service" <<OFFEOF
 [Unit]
 Description=Copy Blink clips to Backblaze B2 (adds only, never deletes)
@@ -104,6 +144,8 @@ User=blink
 Nice=10
 ExecStart=/usr/bin/rclone copy /mnt/blink ${target} --min-age 2m --immutable --fast-list --transfers 4 --stats-one-line --stats 0 -v
 OFFEOF
+  # Pruning runs only after a successful upload (oneshot runs ExecStart lines in order).
+  [[ -n "$keep" ]] && echo "ExecStart=/opt/blink-backup/prune-local.sh /mnt/blink ${target} ${keep}" >> "$tmp/blink-offsite.service"
   cat > "$tmp/blink-offsite.timer" <<OFFEOF
 [Unit]
 Description=Copy Blink clips to Backblaze B2 on a schedule
@@ -116,6 +158,7 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 OFFEOF
+  pct push "$ct" "$tmp/prune-local.sh" /opt/blink-backup/prune-local.sh --user 1000 --group 1000 --perms 0755
   pct push "$ct" "$tmp/blink-offsite.service" /etc/systemd/system/blink-offsite.service --perms 0644
   pct push "$ct" "$tmp/blink-offsite.timer" /etc/systemd/system/blink-offsite.timer --perms 0644
   rm -rf "$tmp"
@@ -123,6 +166,11 @@ OFFEOF
   pct exec "$ct" -- systemctl enable --now blink-offsite.timer >/dev/null 2>&1
   pct exec "$ct" -- systemctl start --no-block blink-offsite.service
   ok "Offsite copy to $target runs ${OFFSITE_SCHEDULE}; the first copy has started"
+  if [[ -n "$keep" ]]; then
+    ok "Host keeps the last $keep days; older clips are removed only once B2 has them"
+  else
+    ok "Host keeps every clip"
+  fi
   echo "  Watch it      : pct exec $ct -- journalctl -u blink-offsite -f"
   echo "  Next run      : pct exec $ct -- systemctl list-timers blink-offsite"
 }

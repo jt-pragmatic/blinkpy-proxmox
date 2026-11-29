@@ -34,6 +34,7 @@ The installer shows its settings and asks before it changes anything. Near the e
 | `OFFSITE` | `ask` | `ask` offers the Backblaze B2 copy at the end, `no` skips it |
 | `OFFSITE_SCHEDULE` | `hourly` | How often clips are copied to B2 (any systemd `OnCalendar` value, e.g. `daily`) |
 | `OFFSITE_CTID` | empty | Set to an existing container ID to only add the B2 copy |
+| `LOCAL_KEEP_DAYS` | empty | With B2 on, days of clips to keep on the host. Blank keeps everything. The installer asks |
 
 ## What it does
 
@@ -56,6 +57,10 @@ Before you run it, in the Backblaze web console:
 2. Create an application key limited to that bucket, with read and write access. Don't use your master key.
 
 The installer asks for the keyID, the applicationKey (typed hidden), the bucket name and a folder inside the bucket (`blink` by default). It checks the key can open the bucket before saving anything. The key is stored only in the container, in `/home/blink/.config/rclone/rclone.conf`, readable by the `blink` user alone. The installer creates no bucket or account. Backblaze bills for storage beyond its free tier.
+
+### Keep only recent clips on the host (optional)
+
+With B2 on, the installer also asks how many days of clips to keep on the host. Leave it blank to keep everything. If you enter a number, say 30, then after each successful upload a `prune-local.sh` step removes host clips older than 30 days, but only the ones rclone confirms are identical in B2 (same size and SHA-1). A clip that's missing or different in B2 stays on the host. B2 keeps every clip permanently. Without B2, nothing on the host is ever removed.
 
 To add the offsite copy to a container you already installed:
 
