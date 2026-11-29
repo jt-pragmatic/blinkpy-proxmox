@@ -3,11 +3,14 @@
 # Creates an unprivileged Debian 12 LXC, installs blinkpy and a backup script,
 # signs you in to Blink once, and starts a service that copies new motion clips
 # to a host folder every 5 minutes. Nothing is ever deleted.
+# At the end it can also copy clips offsite to a Backblaze B2 bucket (optional).
 #
 # Run as root in the Proxmox host shell:
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/jt-pragmatic/blinkpy-proxmox/main/install.sh)"
 # Override any setting below by putting it in front, e.g.
 #   CLIPS_DIR=/tank/blink MODE=local bash -c "$(curl -fsSL ...)"
+# Add the B2 offsite copy to a container you already installed:
+#   OFFSITE_CTID=105 bash -c "$(curl -fsSL ...)"
 set -euo pipefail
 
 # ===== Edit these if you want =====
@@ -24,6 +27,10 @@ RAM_MB="${RAM_MB:-512}"
 INTERVAL="${INTERVAL:-300}"                     # seconds between checks, 300 minimum
 TIMEZONE="${TIMEZONE:-America/Chicago}"
 BLINKPY_VERSION="${BLINKPY_VERSION:-0.25.9}"
+OFFSITE="${OFFSITE:-ask}"                       # ask = offer the Backblaze B2 copy at the end; no = skip it
+OFFSITE_SCHEDULE="${OFFSITE_SCHEDULE:-hourly}"  # how often clips are copied to B2 (systemd OnCalendar)
+OFFSITE_CTID="${OFFSITE_CTID:-}"                # set to an existing container ID to only add the B2 copy
+LOCAL_KEEP_DAYS="${LOCAL_KEEP_DAYS:-}"          # with B2 on: days of clips to keep on the host (blank = keep all)
 # ==================================
 
 G="\e[32m"; R="\e[31m"; Y="\e[33m"; N="\e[0m"
@@ -31,8 +38,154 @@ msg()  { echo -e "${Y}==>${N} $*"; }
 ok()   { echo -e "${G}OK${N}  $*"; }
 die()  { echo -e "${R}ERROR${N} $*" >&2; exit 1; }
 
+# ----- Optional offsite copy to Backblaze B2 -----
+# Uses rclone "copy", never "sync": files are only ever added to the bucket,
+# never deleted or overwritten there, even if they are deleted on the host.
+setup_offsite() {
+  local ct="$1" key_id app_key bucket prefix target tmp tries
+  echo
+  echo "Offsite copy to Backblaze B2"
+  echo "  Copies every clip to a B2 bucket on a schedule (${OFFSITE_SCHEDULE}). Nothing is ever deleted there."
+  echo "  You need a B2 bucket and an application key you made in the Backblaze web console."
+  echo "  Use a key limited to that one bucket, not your master key."
+  echo "  Backblaze bills for storage beyond its free tier. This installer creates no bucket or account."
+  echo
+  read -r -p "Set up the offsite copy now? [y/N] " answer
+  if [[ ! "$answer" =~ ^[Yy]$ ]]; then
+    echo "Skipped. To add it later, run this on the host:"
+    echo "  OFFSITE_CTID=$ct bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/jt-pragmatic/blinkpy-proxmox/main/install.sh)\""
+    return 0
+  fi
+
+  msg "Installing rclone in container $ct"
+  pct exec "$ct" -- bash -c "export DEBIAN_FRONTEND=noninteractive
+    command -v rclone >/dev/null || { apt-get update -qq && apt-get install -y -qq rclone >/dev/null; }
+    install -d -o blink -g blink -m 0700 /home/blink/.config /home/blink/.config/rclone"
+  ok "rclone installed"
+
+  tmp="$(mktemp -d)"
+  for tries in 1 2 3; do
+    read -r -p "B2 keyID: " key_id
+    read -r -s -p "B2 applicationKey (hidden): " app_key; echo
+    read -r -p "B2 bucket name: " bucket
+    read -r -p "Folder inside the bucket [blink]: " prefix
+    prefix="${prefix:-blink}"; prefix="${prefix#/}"; prefix="${prefix%/}"
+    if [[ ! "$key_id" =~ ^[A-Za-z0-9]+$ || ! "$app_key" =~ ^[A-Za-z0-9+/=_-]+$ ]]; then
+      echo "That keyID or applicationKey doesn't look right."; continue
+    fi
+    if [[ ! "$bucket" =~ ^[A-Za-z0-9-]{6,50}$ || ! "$prefix" =~ ^[A-Za-z0-9._/-]*$ || "$prefix" == *..* ]]; then
+      echo "B2 bucket names are 6-50 letters, numbers or dashes, and the folder can't contain odd characters."; continue
+    fi
+    ( umask 077; printf '[b2]\ntype = b2\naccount = %s\nkey = %s\nhard_delete = false\n' "$key_id" "$app_key" > "$tmp/rclone.conf" )
+    pct push "$ct" "$tmp/rclone.conf" /home/blink/.config/rclone/rclone.conf --user 1000 --group 1000 --perms 0600
+    rm -f "$tmp/rclone.conf"
+    if pct exec "$ct" -- su - blink -c "rclone lsf 'b2:${bucket}' --max-depth 1 >/dev/null"; then
+      target="b2:${bucket}${prefix:+/$prefix}"; break
+    fi
+    echo "Couldn't open bucket '$bucket' with that key. Check the key can read and write it ($tries of 3)."
+  done
+  rm -rf "$tmp"; unset app_key
+  if [[ -z "${target:-}" ]]; then
+    pct exec "$ct" -- rm -f /home/blink/.config/rclone/rclone.conf
+    echo "Offsite copy not set up. Your local backup is unaffected."
+    return 0
+  fi
+  ok "Bucket $bucket reachable"
+
+  echo
+  echo "Free up space on the host (optional)"
+  echo "  B2 keeps every clip permanently. The host can keep just recent ones: after each upload,"
+  echo "  host clips older than the number of days you pick are removed, but only once rclone has"
+  echo "  checked that B2 holds an identical copy. Anything not yet confirmed in B2 stays."
+  local keep
+  while true; do
+    read -r -p "Days of clips to keep on the host, blank keeps everything [${LOCAL_KEEP_DAYS}]: " keep
+    keep="${keep:-$LOCAL_KEEP_DAYS}"
+    [[ -z "$keep" ]] && break
+    [[ "$keep" =~ ^[0-9]+$ ]] && (( keep >= 1 && keep <= 3650 )) && break
+    echo "Enter a whole number of days from 1 to 3650, or leave it blank."
+  done
+
+  tmp="$(mktemp -d)"
+  cat > "$tmp/prune-local.sh" <<'PRUNEEOF'
+#!/usr/bin/env bash
+# Remove host clips older than KEEP_DAYS, but only the ones rclone confirms are
+# identical (same size and SHA-1) in the B2 copy. Anything missing or different
+# in B2 is kept. Usage: prune-local.sh <clips folder> <rclone target> <keep days>
+set -euo pipefail
+SRC="$1"; TARGET="$2"; KEEP_DAYS="$3"
+[[ "$KEEP_DAYS" =~ ^[0-9]+$ ]] && (( KEEP_DAYS >= 1 )) || { echo "keep days must be 1 or more" >&2; exit 2; }
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+cd "$SRC"
+find . -type f -name '*.mp4' -mmin +$(( KEEP_DAYS * 1440 )) -printf '%P\n' | LC_ALL=C sort > "$work/old"
+total=$(wc -l < "$work/old")
+if (( total == 0 )); then echo "No host clips older than $KEEP_DAYS days."; exit 0; fi
+# Exit code is non-zero whenever any file is missing or different; that's expected.
+rclone check "$SRC" "$TARGET" --one-way --files-from "$work/old" --match "$work/match" -q || true
+touch "$work/match"
+LC_ALL=C sort "$work/match" | LC_ALL=C comm -12 "$work/old" - > "$work/safe"
+removed=0
+while IFS= read -r f; do
+  [[ -n "$f" && "$f" != /* && "$f" != *..* && -f "$SRC/$f" ]] || continue
+  rm -f -- "$SRC/$f"; removed=$(( removed + 1 ))
+done < "$work/safe"
+find "$SRC" -mindepth 1 -type d -empty -mmin +1440 -delete
+echo "Removed $removed host clips older than $KEEP_DAYS days that are safely in B2; kept $(( total - removed )) not yet confirmed there."
+PRUNEEOF
+  cat > "$tmp/blink-offsite.service" <<OFFEOF
+[Unit]
+Description=Copy Blink clips to Backblaze B2 (adds only, never deletes)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=blink
+Nice=10
+ExecStart=/usr/bin/rclone copy /mnt/blink ${target} --min-age 2m --immutable --fast-list --transfers 4 --stats-one-line --stats 0 -v
+OFFEOF
+  # Pruning runs only after a successful upload (oneshot runs ExecStart lines in order).
+  [[ -n "$keep" ]] && echo "ExecStart=/opt/blink-backup/prune-local.sh /mnt/blink ${target} ${keep}" >> "$tmp/blink-offsite.service"
+  cat > "$tmp/blink-offsite.timer" <<OFFEOF
+[Unit]
+Description=Copy Blink clips to Backblaze B2 on a schedule
+
+[Timer]
+OnCalendar=${OFFSITE_SCHEDULE}
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+OFFEOF
+  pct push "$ct" "$tmp/prune-local.sh" /opt/blink-backup/prune-local.sh --user 1000 --group 1000 --perms 0755
+  pct push "$ct" "$tmp/blink-offsite.service" /etc/systemd/system/blink-offsite.service --perms 0644
+  pct push "$ct" "$tmp/blink-offsite.timer" /etc/systemd/system/blink-offsite.timer --perms 0644
+  rm -rf "$tmp"
+  pct exec "$ct" -- systemctl daemon-reload
+  pct exec "$ct" -- systemctl enable --now blink-offsite.timer >/dev/null 2>&1
+  pct exec "$ct" -- systemctl start --no-block blink-offsite.service
+  ok "Offsite copy to $target runs ${OFFSITE_SCHEDULE}; the first copy has started"
+  if [[ -n "$keep" ]]; then
+    ok "Host keeps the last $keep days; older clips are removed only once B2 has them"
+  else
+    ok "Host keeps every clip"
+  fi
+  echo "  Watch it      : pct exec $ct -- journalctl -u blink-offsite -f"
+  echo "  Next run      : pct exec $ct -- systemctl list-timers blink-offsite"
+}
+
 [[ $EUID -eq 0 ]] || die "Run this as root on the Proxmox host."
 command -v pct >/dev/null || die "pct not found. Run this on the Proxmox host, not inside a container."
+[[ "$OFFSITE" == ask || "$OFFSITE" == no ]] || die "OFFSITE must be ask or no."
+
+if [[ -n "$OFFSITE_CTID" ]]; then
+  pct status "$OFFSITE_CTID" 2>/dev/null | grep -q running || die "Container $OFFSITE_CTID isn't running. Start it first."
+  pct exec "$OFFSITE_CTID" -- id blink >/dev/null 2>&1 || die "Container $OFFSITE_CTID doesn't look like a Blink backup container."
+  setup_offsite "$OFFSITE_CTID"
+  exit 0
+fi
+
 [[ "$MODE" == cloud || "$MODE" == local ]] || die "MODE must be cloud or local."
 (( INTERVAL >= 300 )) || die "INTERVAL must be 300 seconds or more."
 if pct status "$CTID" >/dev/null 2>&1; then die "Container $CTID already exists. Set CTID to a free ID."; fi
@@ -43,6 +196,7 @@ echo "  Container ID : $CTID ($CT_HOSTNAME)"
 echo "  Clips folder : $CLIPS_DIR (host)  ->  /mnt/blink (container)"
 echo "  Mode         : $MODE, checking every ${INTERVAL}s"
 echo "  Resources    : ${CORES} core, ${RAM_MB} MB RAM, ${DISK_GB} GB on $DISK_STORAGE"
+[[ "$OFFSITE" == ask ]] && echo "  Offsite copy : offered at the end (Backblaze B2, optional)"
 echo
 read -r -p "Create this container? [y/N] " answer
 [[ "$answer" =~ ^[Yy]$ ]] || die "Stopped. Nothing was changed."
@@ -296,6 +450,8 @@ fi
 
 pct exec "$CTID" -- systemctl enable --now blink-backup >/dev/null 2>&1
 ok "Backup service running"
+
+[[ "$OFFSITE" == ask ]] && setup_offsite "$CTID"
 
 echo
 echo -e "${G}All set.${N} New motion clips will appear in $CLIPS_DIR within about 10 minutes."
