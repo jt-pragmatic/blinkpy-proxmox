@@ -31,6 +31,9 @@ The installer shows its settings and asks before it changes anything. Near the e
 | `DISK_GB` / `CORES` / `RAM_MB` | `4` / `1` / `512` | Container size |
 | `INTERVAL` | `300` | Seconds between checks (300 minimum) |
 | `TIMEZONE` | `America/Chicago` | Time zone used in clip file names |
+| `OFFSITE` | `ask` | `ask` offers the Backblaze B2 copy at the end, `no` skips it |
+| `OFFSITE_SCHEDULE` | `hourly` | How often clips are copied to B2 (any systemd `OnCalendar` value, e.g. `daily`) |
+| `OFFSITE_CTID` | empty | Set to an existing container ID to only add the B2 copy |
 
 ## What it does
 
@@ -39,8 +42,34 @@ The installer shows its settings and asks before it changes anything. Near the e
 3. Installs Python and [blinkpy](https://github.com/fronzbot/blinkpy) in a virtual environment.
 4. Installs `blink_backup.py` and a `blink-backup` systemd service.
 5. Signs you in to Blink once, then starts the service.
+6. Optionally sets up an offsite copy to Backblaze B2 (see below).
 
 Clips are saved as `CLIPS_DIR/<camera>/<YYYY-MM>/<camera>-<time>.mp4`.
+
+## Offsite copy to Backblaze B2 (optional)
+
+At the end the installer asks whether to copy clips to a Backblaze B2 bucket. If you say yes, it installs [rclone](https://rclone.org) in the container and adds a `blink-offsite` timer that runs `rclone copy` every hour. It only ever adds files to the bucket. It never deletes or overwrites anything there, even if you delete clips at home.
+
+Before you run it, in the Backblaze web console:
+
+1. Create a private bucket.
+2. Create an application key limited to that bucket, with read and write access. Don't use your master key.
+
+The installer asks for the keyID, the applicationKey (typed hidden), the bucket name and a folder inside the bucket (`blink` by default). It checks the key can open the bucket before saving anything. The key is stored only in the container, in `/home/blink/.config/rclone/rclone.conf`, readable by the `blink` user alone. The installer creates no bucket or account. Backblaze bills for storage beyond its free tier.
+
+To add the offsite copy to a container you already installed:
+
+```bash
+OFFSITE_CTID=CTID bash -c "$(curl -fsSL https://raw.githubusercontent.com/jt-pragmatic/blinkpy-proxmox/main/install.sh)"
+```
+
+```bash
+pct exec CTID -- journalctl -u blink-offsite -f            # watch an upload
+pct exec CTID -- systemctl list-timers blink-offsite       # next run
+pct exec CTID -- systemctl start blink-offsite             # upload now
+```
+
+To get clips back, download them in the Backblaze web console, or with `rclone copy b2:BUCKET/blink/<camera>/<YYYY-MM> .` from inside the container.
 
 ## Everyday commands
 
@@ -59,4 +88,4 @@ If the sign-in stops working, the service stops rather than retrying, so Blink n
 
 - This is unofficial. Blink only supports IFTTT and Alexa as integrations, and has blocked accounts whose tools sent bursts of requests, so keep `INTERVAL` at 300 or more.
 - In `local` mode only clips made after the service starts are copied. Older clips stay on the USB stick.
-- Proxmox container backups skip the `CLIPS_DIR` mount, so back that folder up separately.
+- Proxmox container backups skip the `CLIPS_DIR` mount, so back that folder up separately, for example with the B2 copy above.
