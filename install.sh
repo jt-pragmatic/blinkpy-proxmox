@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# Blink clip backup: one-command installer for Proxmox VE.
+# Creates an unprivileged Debian 12 LXC, installs blinkpy and a backup script,
+# signs you in to Blink once, and starts a service that copies new motion clips
+# to a host folder every 5 minutes. Nothing is ever deleted.
+#
+# Run as root in the Proxmox host shell:
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/jt-pragmatic/blinkpy-proxmox/main/install.sh)"
+# Override any setting below by putting it in front, e.g.
+#   CLIPS_DIR=/tank/blink MODE=local bash -c "$(curl -fsSL ...)"
+set -euo pipefail
+
+# ===== Edit these if you want =====
+CTID="${CTID:-$(pvesh get /cluster/nextid)}"   # container ID (next free one by default)
+CT_HOSTNAME="${CT_HOSTNAME:-blink-backup}"
+CLIPS_DIR="${CLIPS_DIR:-/mnt/bulk/blink}"       # host folder where clips are saved
+MODE="${MODE:-cloud}"                           # cloud = you have a Blink plan; local = USB stick, no plan
+DISK_STORAGE="${DISK_STORAGE:-local-lvm}"       # storage for the container's own disk
+TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"   # storage that holds CT templates
+BRIDGE="${BRIDGE:-vmbr0}"
+DISK_GB="${DISK_GB:-4}"
+CORES="${CORES:-1}"
+RAM_MB="${RAM_MB:-512}"
+INTERVAL="${INTERVAL:-300}"                     # seconds between checks, 300 minimum
+TIMEZONE="${TIMEZONE:-America/Chicago}"
+BLINKPY_VERSION="${BLINKPY_VERSION:-0.25.9}"
+# ==================================
+
+G="\e[32m"; R="\e[31m"; Y="\e[33m"; N="\e[0m"
+msg()  { echo -e "${Y}==>${N} $*"; }
+ok()   { echo -e "${G}OK${N}  $*"; }
+die()  { echo -e "${R}ERROR${N} $*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "Run this as root on the Proxmox host."
+command -v pct >/dev/null || die "pct not found. Run this on the Proxmox host, not inside a container."
+[[ "$MODE" == cloud || "$MODE" == local ]] || die "MODE must be cloud or local."
+(( INTERVAL >= 300 )) || die "INTERVAL must be 300 seconds or more."
+if pct status "$CTID" >/dev/null 2>&1; then die "Container $CTID already exists. Set CTID to a free ID."; fi
+
+echo
+echo "Blink clip backup installer"
+echo "  Container ID : $CTID ($CT_HOSTNAME)"
+echo "  Clips folder : $CLIPS_DIR (host)  ->  /mnt/blink (container)"
+echo "  Mode         : $MODE, checking every ${INTERVAL}s"
+echo "  Resources    : ${CORES} core, ${RAM_MB} MB RAM, ${DISK_GB} GB on $DISK_STORAGE"
+echo
+read -r -p "Create this container? [y/N] " answer
+[[ "$answer" =~ ^[Yy]$ ]] || die "Stopped. Nothing was changed."
+
+msg "Finding the newest Debian 12 template"
+pveam update >/dev/null
+TEMPLATE="$(pveam available --section system | awk '/debian-12-standard/ {print $2}' | sort -V | tail -n1)"
+[[ -n "$TEMPLATE" ]] || die "No Debian 12 template found in pveam."
+if ! pveam list "$TEMPLATE_STORAGE" | grep -q "$TEMPLATE"; then
+  msg "Downloading $TEMPLATE"
+  pveam download "$TEMPLATE_STORAGE" "$TEMPLATE" >/dev/null
+fi
+ok "Template $TEMPLATE"
+
+msg "Preparing $CLIPS_DIR"
+mkdir -p "$CLIPS_DIR"
+chown 101000:101000 "$CLIPS_DIR"   # user 1000 inside an unprivileged CT
+ok "Clips folder ready"
+
+msg "Creating container $CTID"
+pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}" \
+  --hostname "$CT_HOSTNAME" --unprivileged 1 --features nesting=1 \
+  --cores "$CORES" --memory "$RAM_MB" --swap 256 \
+  --rootfs "${DISK_STORAGE}:${DISK_GB}" \
+  --net0 "name=eth0,bridge=${BRIDGE},ip=dhcp" \
+  --mp0 "${CLIPS_DIR},mp=/mnt/blink" \
+  --timezone "$TIMEZONE" --onboot 1 >/dev/null
+pct start "$CTID"
+ok "Container $CTID started"
+
+msg "Waiting for the network"
+for _ in $(seq 1 30); do
+  if pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null 2>&1 || die "Container $CTID has no network. Check DHCP on $BRIDGE."
+ok "Network up"
+
+msg "Installing Python and blinkpy $BLINKPY_VERSION (takes a minute)"
+pct exec "$CTID" -- bash -c "export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y -qq python3-venv >/dev/null
+  id blink >/dev/null 2>&1 || useradd -m -u 1000 -s /bin/bash blink
+  mkdir -p /opt/blink-backup && chown blink:blink /opt/blink-backup
+  su - blink -c 'python3 -m venv /opt/blink-backup/venv && /opt/blink-backup/venv/bin/pip install -q blinkpy==$BLINKPY_VERSION'"
+ok "blinkpy installed"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+cat > "$TMP/blink_backup.py" <<'PYEOF'
+#!/usr/bin/env python3
+"""Copy every Blink motion clip to your own storage. It never deletes anything.
+
+  python3 blink_backup.py login   # one time: sign in, enter the code Blink sends you
+  python3 blink_backup.py run     # keeps running and saves new clips every few minutes
+"""
+import argparse
+import asyncio
+import datetime
+import getpass
+import json
+import logging
+import os
+import sys
+
+from aiohttp import ClientSession
+from blinkpy.auth import Auth, BlinkTwoFARequiredError
+from blinkpy.blinkpy import Blink
+from slugify import slugify
+
+HOME = os.path.expanduser("~/blink-backup")
+DEFAULT_CLIPS = os.path.join(HOME, "clips")
+DEFAULT_CREDS = os.path.join(HOME, "blink-login.json")
+MIN_INTERVAL = 300  # seconds; going faster risks Blink flagging the account
+MAX_FAILED_ROUNDS = 6  # stop after about 30 minutes of failures
+SIGNIN_EXPIRED = 3  # exit code that tells systemd not to restart
+
+log = logging.getLogger("blink_backup")
+
+
+def save_creds(blink, path):
+    """Save sign-in tokens without the password, readable only by you."""
+    data = dict(blink.auth.login_attributes)
+    data.pop("password", None)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def clip_path(root):
+    """Build clips/<camera>/<YYYY-MM>/<camera>-<time>.mp4 for cloud clips."""
+    def fmt(created_at, camera_name, _path):
+        when = datetime.datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        when = when.astimezone()
+        folder = os.path.join(root, slugify(camera_name), when.strftime("%Y-%m"))
+        os.makedirs(folder, exist_ok=True)
+        name = f"{slugify(camera_name)}-{when.strftime('%Y%m%d-%H%M%S')}.mp4"
+        return os.path.join(folder, name)
+    return fmt
+
+
+async def login(args):
+    os.makedirs(os.path.dirname(args.creds), exist_ok=True)
+    async with ClientSession() as session:
+        blink = Blink(session=session)
+        email = input("Blink email: ").strip()
+        password = getpass.getpass("Blink password (not shown as you type): ")
+        blink.auth = Auth({"username": email, "password": password},
+                          no_prompt=True, session=session)
+        try:
+            ok = await blink.start()
+        except BlinkTwoFARequiredError:
+            code = input("Enter the code Blink just texted or emailed you: ").strip()
+            ok = await blink.send_2fa_code(code)
+        if not ok:
+            print("Sign-in didn't work. Check your email and password and try again.")
+            return 1
+        save_creds(blink, args.creds)
+        print(f"Signed in. Saved your sign-in to {args.creds}")
+        for name, cam in blink.cameras.items():
+            print(f"  camera: {name}")
+        for name, sync in blink.sync.items():
+            print(f"  sync module: {name}, USB local storage active: {sync.local_storage}")
+    return 0
+
+
+async def run(args):
+    interval = max(args.interval, MIN_INTERVAL)
+    os.makedirs(args.clips, exist_ok=True)
+    if not os.path.exists(args.creds):
+        log.error("No saved sign-in at %s. Run 'login' first.", args.creds)
+        return SIGNIN_EXPIRED
+    with open(args.creds) as f:
+        data = json.load(f)
+
+    async with ClientSession() as session:
+        blink = Blink(session=session, refresh_rate=interval - 30,
+                      motion_interval=max(interval // 60 * 2, 10))
+        blink.auth = Auth(data, no_prompt=True, session=session)
+        try:
+            ok = await blink.start()
+        except BlinkTwoFARequiredError:
+            ok = False
+        if not ok:
+            log.error("Saved sign-in no longer works. Run 'login' again.")
+            return SIGNIN_EXPIRED
+        save_creds(blink, args.creds)
+        log.info("Watching %d camera(s), mode=%s, every %ds, saving to %s",
+                 len(blink.cameras), args.mode, interval, args.clips)
+
+        failed = 0
+        while True:
+            try:
+                await blink.refresh()
+                if args.mode == "cloud":
+                    since = (datetime.datetime.now()
+                             - datetime.timedelta(days=args.days_back))
+                    # Skips any clip already on disk, so re-checking is safe.
+                    await blink.download_videos(
+                        args.clips, since=since.strftime("%Y/%m/%d %H:%M"),
+                        stop=args.pages, delay=2, filename_format=clip_path(args.clips))
+                else:
+                    for name, cam in blink.cameras.items():
+                        folder = os.path.join(args.clips, slugify(name),
+                                              datetime.datetime.now().strftime("%Y-%m"))
+                        os.makedirs(folder, exist_ok=True)
+                        await cam.save_recent_clips(
+                            output_dir=folder,
+                            file_pattern="${name}-${created}.mp4")
+                save_creds(blink, args.creds)  # keep refreshed tokens
+                failed = 0
+            except Exception:  # keep going; one bad round shouldn't stop backups
+                failed += 1
+                log.exception("Round failed (%d in a row); trying again next round",
+                              failed)
+                if failed >= MAX_FAILED_ROUNDS:
+                    log.error("Too many failed rounds. Run 'login' again, then "
+                              "restart the service.")
+                    return SIGNIN_EXPIRED
+            await asyncio.sleep(interval)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=["login", "run"])
+    p.add_argument("--clips", default=os.environ.get("BLINK_CLIPS", DEFAULT_CLIPS),
+                   help="folder where clips are saved")
+    p.add_argument("--creds", default=os.environ.get("BLINK_CREDS", DEFAULT_CREDS))
+    p.add_argument("--mode", choices=["cloud", "local"],
+                   default=os.environ.get("BLINK_MODE", "cloud"),
+                   help="cloud = you have a Blink plan; local = USB drive, no plan")
+    p.add_argument("--interval", type=int,
+                   default=int(os.environ.get("BLINK_INTERVAL", "300")),
+                   help="seconds between checks (300 minimum)")
+    p.add_argument("--days-back", type=int, default=2,
+                   help="cloud mode: how many days back to re-check each round")
+    p.add_argument("--pages", type=int, default=5,
+                   help="cloud mode: pages of clips to read each round (about 25 a page)")
+    args = p.parse_args()
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    sys.exit(asyncio.run(login(args) if args.command == "login" else run(args)))
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+cat > "$TMP/blink-backup.service" <<SVCEOF
+[Unit]
+Description=Copy Blink clips to local storage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=blink
+ExecStart=/opt/blink-backup/venv/bin/python /opt/blink-backup/blink_backup.py run --clips /mnt/blink --mode ${MODE} --interval ${INTERVAL}
+Restart=on-failure
+RestartSec=300
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=multi-user.target
+SVCEOF
+
+pct push "$CTID" "$TMP/blink_backup.py" /opt/blink-backup/blink_backup.py --user 1000 --group 1000 --perms 0755
+pct push "$CTID" "$TMP/blink-backup.service" /etc/systemd/system/blink-backup.service --perms 0644
+pct exec "$CTID" -- systemctl daemon-reload
+ok "Backup script and service installed"
+
+LOGIN="/opt/blink-backup/venv/bin/python /opt/blink-backup/blink_backup.py login"
+echo
+echo "Now sign in to Blink. Type your Blink email and password, then the code Blink sends you."
+echo "Your password is not saved; only sign-in tokens are kept inside the container."
+signed_in=no
+for attempt in 1 2 3; do
+  if pct exec "$CTID" -- su - blink -c "$LOGIN"; then signed_in=yes; break; fi
+  [[ $attempt -lt 3 ]] && echo "Sign-in didn't work. Try again ($attempt of 3)."
+done
+
+if [[ "$signed_in" != yes ]]; then
+  echo
+  echo "Container $CTID is set up, but you're not signed in yet. To finish later, run:"
+  echo "  pct exec $CTID -- su - blink -c '$LOGIN'"
+  echo "  pct exec $CTID -- systemctl enable --now blink-backup"
+  exit 1
+fi
+
+pct exec "$CTID" -- systemctl enable --now blink-backup >/dev/null 2>&1
+ok "Backup service running"
+
+echo
+echo -e "${G}All set.${N} New motion clips will appear in $CLIPS_DIR within about 10 minutes."
+echo "  Watch it work : pct exec $CTID -- journalctl -u blink-backup -f"
+echo "  See new clips : find $CLIPS_DIR -name '*.mp4' -mmin -15"
+echo "  Sign in again : pct exec $CTID -- su - blink -c '$LOGIN'"
+echo "                  then: pct exec $CTID -- systemctl restart blink-backup"
